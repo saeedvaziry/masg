@@ -1,0 +1,12 @@
+/libexec
+.DS_Store
+
+# Secrets and signing files
+.env
+.env.*
+!.env.example
+*.p12
+*.cer
+*.p8
+*.mobileprovision
+*.provisionprofile

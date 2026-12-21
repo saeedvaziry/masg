@@ -1,0 +1,382 @@
+#!/bin/zsh
+# masg: Mac App Secrets Generator.
+#
+# Sets the GitHub Actions secrets a Developer ID signed + notarized macOS
+# release needs, on the repository of the current directory:
+#
+#   DEVELOPER_ID_APPLICATION_CERTIFICATE  your Developer ID identity as a base64 .p12
+#   DEVELOPER_ID_APPLICATION_PASSWORD     the .p12's password (generated)
+#   KEYCHAIN_PASSWORD                     password for CI's temporary keychain (generated)
+#   APPLE_TEAM_ID                         read from the certificate
+#   APPLE_ID                              from the environment or .env, else asked once
+#   APPLE_APP_SPECIFIC_PASSWORD           asked once, verified, kept in your login keychain
+#
+# Missing secrets are set; for existing ones you choose to replace or skip.
+#
+# With --profile BUNDLE_ID it sets DEVELOPER_ID_PROVISIONING_PROFILE instead: the Developer ID
+# provisioning profile for that bundle identifier, with the capabilities --entitlement names.
+# Xcode's automatic signing registers the identifier, turns the capabilities on and makes the
+# profile, as it does for an app it exports, so it needs Xcode signed in to the team's account.
+set -euo pipefail
+setopt extended_glob
+
+root=${0:A:h}
+helper=$root/libexec/masg-export-identity
+service=masg
+env_file=$root/.env
+apple_password_url=https://account.apple.com/account/manage
+
+usage() {
+    cat <<'EOF'
+usage: masg [options]
+
+  -R, --repo OWNER/REPO   repository (default: the one for this directory)
+  -i, --identity TEXT     Developer ID identity: SHA-1 or part of its name
+  -y, --yes               replace existing secrets without asking
+  -s, --skip-existing     never replace existing secrets
+  -n, --dry-run           show what would happen, change nothing
+      --forget            remove the stored app-specific password and exit
+      --profile ID        set DEVELOPER_ID_PROVISIONING_PROFILE to the Developer ID profile for
+                          bundle identifier ID, made by Xcode if there isn't one
+      --entitlement KEY   a boolean capability the profile must grant (repeatable), e.g.
+                          com.apple.developer.accessory-access.usb
+      --profile-secret N  the secret to set instead of DEVELOPER_ID_PROVISIONING_PROFILE
+  -h, --help              show this help
+EOF
+}
+
+info() { print -r -- "==> $*" }
+warn() { print -ru2 -- "warning: $*" }
+fail() { print -ru2 -- "masg: $*"; exit 1 }
+
+repo="" identity_query="" yes="" skip_existing="" dry_run="" forget=""
+profile_id="" profile_secret=DEVELOPER_ID_PROVISIONING_PROFILE
+entitlements=()
+while (( $# )); do
+    case $1 in
+        -R|--repo) repo=${2:?}; shift 2 ;;
+        -i|--identity) identity_query=${2:?}; shift 2 ;;
+        -y|--yes) yes=1; shift ;;
+        -s|--skip-existing) skip_existing=1; shift ;;
+        -n|--dry-run) dry_run=1; shift ;;
+        --forget) forget=1; shift ;;
+        --profile) profile_id=${2:?}; shift 2 ;;
+        --entitlement) entitlements+=${2:?}; shift 2 ;;
+        --profile-secret) profile_secret=${2:?}; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+
+ask() { # ask PROMPT [DEFAULT] -> REPLY
+    local prompt=$1 default=${2:-}
+    [[ -n $default ]] && prompt="$prompt [$default]"
+    read -r "REPLY?$prompt: " < /dev/tty
+    [[ -z $REPLY ]] && REPLY=$default
+    return 0
+}
+
+confirm() { # confirm PROMPT -> true for y
+    local answer
+    read -r "answer?$1 [y/N] " < /dev/tty
+    [[ $answer == [yY]* ]]
+}
+
+# get_apple_id: sets apple_id from $APPLE_ID, else from .env, else asks and saves it there.
+# .env is read, never sourced, so nothing in it runs.
+apple_id=""
+get_apple_id() {
+    [[ -n $apple_id ]] && return
+    apple_id=${APPLE_ID:-}
+    if [[ -z $apple_id && -r $env_file ]]; then
+        local line
+        while IFS= read -r line || [[ -n $line ]]; do
+            [[ $line =~ '^[[:space:]]*APPLE_ID[[:space:]]*=[[:space:]]*(.*)$' ]] || continue
+            apple_id=${match[1]%%[[:space:]]#}
+            apple_id=${(Q)apple_id}
+        done < "$env_file"
+    fi
+    [[ -n $apple_id ]] && return
+    ask "Apple ID used for notarization"
+    [[ -n $REPLY ]] || fail "an Apple ID is required"
+    apple_id=$REPLY
+    (umask 077; print -r -- "APPLE_ID=$apple_id" >> "$env_file")
+    info "saved APPLE_ID to $env_file"
+}
+
+if [[ -n $forget ]]; then
+    get_apple_id
+    security delete-generic-password -s "$service" -a "$apple_id" >/dev/null 2>&1 \
+        && info "removed the app-specific password for $apple_id" \
+        || info "nothing stored for $apple_id"
+    exit 0
+fi
+
+# --- repository ---------------------------------------------------------------
+
+command -v gh >/dev/null || fail "the GitHub CLI (gh) is required"
+if [[ -z $repo ]]; then
+    repo=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null) \
+        || fail "not inside a GitHub repository (or pass -R OWNER/REPO)"
+fi
+existing=(${(f)"$(gh secret list -R "$repo" --json name -q '.[].name')"})
+info "repository: $repo"
+
+tmp=$(mktemp -d)
+chmod 700 "$tmp"
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 130' INT TERM  # so Ctrl-C also removes the exported certificate
+
+# --- values -------------------------------------------------------------------
+
+identity_hash="" identity_name="" team_id=""
+pick_identity() {
+    [[ -n $identity_hash ]] && return
+    local -a hashes names
+    local line
+    for line in ${(f)"$(security find-identity -v -p codesigning)"}; do
+        [[ $line =~ '([0-9A-F]{40}) "(Developer ID Application: [^"]+)"' ]] || continue
+        hashes+=$match[1]
+        names+=$match[2]
+    done
+    (( ${#hashes} )) || fail "no Developer ID Application identity in your keychain"
+    local query=$identity_query
+    local -a picks=()
+    for i in {1..${#hashes}}; do
+        if [[ -z $query || $hashes[$i] == ${query:u} || $names[$i] == *$query* ]]; then
+            picks+=$i
+        fi
+    done
+    (( ${#picks} )) || fail "no Developer ID identity matches \"$query\""
+    local pick=$picks[1]
+    if (( ${#picks} > 1 )); then
+        print "Developer ID identities:"
+        for i in {1..${#picks}}; do print "  $i) $names[$picks[$i]]"; done
+        ask "Use which" 1
+        pick=$picks[$REPLY]
+        [[ -n $pick ]] || fail "invalid choice"
+    fi
+    identity_hash=$hashes[$pick]
+    identity_name=$names[$pick]
+    [[ $identity_name =~ '\(([A-Z0-9]{10})\)$' ]] || fail "cannot read the team ID from \"$identity_name\""
+    team_id=$match[1]
+    info "identity: $identity_name"
+}
+
+random_password() { openssl rand -base64 32 | tr -d '\n' }
+
+verify_app_password() { # verify_app_password PASSWORD
+    xcrun notarytool history --apple-id "$apple_id" --team-id "$team_id" \
+        --password "$1" --output-format json >/dev/null 2>&1
+}
+
+app_password=""
+get_app_password() {
+    pick_identity
+    get_apple_id
+    app_password=$(security find-generic-password -s "$service" -a "$apple_id" -w 2>/dev/null || true)
+    if [[ -n $app_password ]]; then
+        verify_app_password "$app_password" && return
+        warn "the stored app-specific password for $apple_id was rejected by Apple"
+    fi
+    # Only Apple can issue these (no API), so an empty answer opens the page
+    # where you create one, then asks again.
+    print "Create one at $apple_password_url"
+    print "  (Sign-In and Security > App-Specific Passwords)"
+    while true; do
+        read -rs "app_password?App-specific password for $apple_id (Enter to create one): " < /dev/tty
+        print
+        if [[ -z $app_password ]]; then
+            info "opening $apple_password_url"
+            open "$apple_password_url"
+            continue
+        fi
+        if verify_app_password "$app_password"; then
+            break
+        fi
+        warn "Apple rejected that password (or the notary service is unreachable)"
+        confirm "Use it anyway?" && break
+    done
+    security add-generic-password -U -s "$service" -a "$apple_id" \
+        -l "masg app-specific password" -w "$app_password"
+    info "app-specific password verified and saved to your login keychain"
+}
+
+# --- provisioning profile ---------------------------------------------------------
+
+profile_folders=("$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+                 "$HOME/Library/MobileDevice/Provisioning Profiles")
+
+# find_direct_profile: the newest unexpired Developer ID profile for $profile_id that grants every
+# entitlement asked for, in REPLY.
+find_direct_profile() {
+    REPLY=""
+    local folder file decoded name newest=0 expires key
+    for folder in $profile_folders; do
+        for file in "$folder"/*(N.); do
+            decoded=$tmp/candidate.plist
+            security cms -D -i "$file" > "$decoded" 2>/dev/null || continue
+            [[ $(plutil -extract 'Entitlements.com\.apple\.application-identifier' raw "$decoded" 2>/dev/null) == "$team_id.$profile_id" ]] || continue
+            # Only a Developer ID profile runs on any Mac.
+            [[ $(plutil -extract ProvisionsAllDevices raw "$decoded" 2>/dev/null) == true ]] || continue
+            for key in $entitlements; do
+                [[ $(plutil -extract "Entitlements.${key//./\\.}" raw "$decoded" 2>/dev/null) == true ]] || continue 2
+            done
+            expires=$(date -j -f %Y-%m-%dT%H:%M:%SZ "$(plutil -extract ExpirationDate raw "$decoded")" +%s 2>/dev/null) || continue
+            (( expires > $(date +%s) && expires > newest )) || continue
+            newest=$expires
+            REPLY=$file
+        done
+    done
+}
+
+# make_direct_profile: has Xcode export a stub app with this identifier and these capabilities, for
+# Developer ID with automatic signing. That registers the identifier, turns the capabilities on and
+# leaves a "Mac Team Direct Provisioning Profile" where find_direct_profile looks.
+make_direct_profile() {
+    command -v xcodegen >/dev/null || fail "making a profile needs xcodegen: brew install xcodegen"
+    local stub=$tmp/stub key
+    mkdir -p "$stub/Sources"
+    print -r -- 'print("stub")' > "$stub/Sources/main.swift"
+    {
+        print -r -- "name: ProfileStub"
+        print -r -- "targets:"
+        print -r -- "  ProfileStub:"
+        print -r -- "    type: application"
+        print -r -- "    platform: macOS"
+        print -r -- "    sources: [Sources]"
+        print -r -- "    entitlements:"
+        print -r -- "      path: Stub.entitlements"
+        if (( ${#entitlements} )); then
+            print -r -- "      properties:"
+            for key in $entitlements; do print -r -- "        \"$key\": true"; done
+        fi
+        print -r -- "    settings:"
+        print -r -- "      PRODUCT_BUNDLE_IDENTIFIER: \"$profile_id\""
+        print -r -- "      DEVELOPMENT_TEAM: \"$team_id\""
+        print -r -- "      CODE_SIGN_STYLE: Automatic"
+        print -r -- "      ENABLE_HARDENED_RUNTIME: YES"
+        print -r -- "      GENERATE_INFOPLIST_FILE: YES"
+    } > "$stub/project.yml"
+    xcodegen generate --spec "$stub/project.yml" --project "$stub" --quiet
+    plutil -create xml1 "$stub/export.plist"
+    plutil -insert method -string developer-id "$stub/export.plist"
+    plutil -insert signingStyle -string automatic "$stub/export.plist"
+    plutil -insert teamID -string "$team_id" "$stub/export.plist"
+    info "asking Xcode to make the Developer ID profile for $profile_id"
+    xcodebuild -project "$stub/ProfileStub.xcodeproj" -scheme ProfileStub -configuration Release \
+        -archivePath "$stub/stub.xcarchive" -derivedDataPath "$stub/build" \
+        -allowProvisioningUpdates archive > "$stub/archive.log" 2>&1 \
+        || { tail -20 "$stub/archive.log" >&2; fail "Xcode couldn't archive the stub app"; }
+    xcodebuild -exportArchive -archivePath "$stub/stub.xcarchive" -exportPath "$stub/export" \
+        -exportOptionsPlist "$stub/export.plist" -allowProvisioningUpdates > "$stub/export.log" 2>&1 \
+        || { tail -20 "$stub/export.log" >&2; fail "Xcode couldn't export the stub app for Developer ID"; }
+}
+
+if [[ -n $profile_id ]]; then
+    pick_identity
+    if (( ${existing[(Ie)$profile_secret]} )) && [[ -z $yes ]]; then
+        [[ -n $skip_existing ]] && { info "$profile_secret already set, kept"; exit 0; }
+        if [[ -n $dry_run ]]; then
+            print -r -- "  replace $profile_secret with the Developer ID profile for $profile_id"
+            exit 0
+        fi
+        confirm "$profile_secret already set on $repo. Replace it with the profile for $profile_id?" || exit 0
+    elif [[ -n $dry_run ]]; then
+        print -r -- "  set   $profile_secret to the Developer ID profile for $profile_id"
+        exit 0
+    fi
+    find_direct_profile
+    if [[ -z $REPLY ]]; then
+        make_direct_profile
+        find_direct_profile
+        [[ -n $REPLY ]] || fail "Xcode exported the stub, but no Developer ID profile for $profile_id grants ${(j:, :)entitlements:-what was asked}"
+    fi
+    info "profile: ${REPLY:t}"
+    base64 -i "$REPLY" | tr -d '\n' | gh secret set "$profile_secret" -R "$repo" >/dev/null
+    print -r -- "  set   $profile_secret"
+    exit 0
+fi
+
+# --- plan: decide what to set before generating anything -----------------------
+
+# should_set NAME... : true if any of the names should be (re)set.
+should_set() {
+    local present=()
+    for name in "$@"; do
+        (( ${existing[(Ie)$name]} )) && present+=$name
+    done
+    (( ${#present} == 0 )) && return 0
+    [[ -n $yes ]] && return 0
+    [[ -n $skip_existing || -n $dry_run ]] && return 1
+    confirm "${(j:, :)present} already set on $repo. Replace?"
+}
+
+typeset -A plan  # name -> set | keep
+plan_group() {
+    if should_set "$@"; then
+        for n in "$@"; do plan[$n]=set; done
+    else
+        for n in "$@"; do plan[$n]=keep; done
+    fi
+}
+# The certificate and its password only work together, so they go as a pair.
+plan_group DEVELOPER_ID_APPLICATION_CERTIFICATE DEVELOPER_ID_APPLICATION_PASSWORD
+plan_group KEYCHAIN_PASSWORD
+plan_group APPLE_TEAM_ID
+plan_group APPLE_ID
+plan_group APPLE_APP_SPECIFIC_PASSWORD
+
+order=(DEVELOPER_ID_APPLICATION_CERTIFICATE DEVELOPER_ID_APPLICATION_PASSWORD
+       KEYCHAIN_PASSWORD APPLE_TEAM_ID APPLE_ID APPLE_APP_SPECIFIC_PASSWORD)
+
+if [[ -n $dry_run ]]; then
+    for n in $order; do
+        if [[ ${plan[$n]} == set ]]; then print -r -- "  set   $n"
+        else print -r -- "  keep  $n (already set)"; fi
+    done
+    exit 0
+fi
+if [[ ${(v)plan} != *set* ]]; then
+    info "nothing to do"
+    exit 0
+fi
+
+# --- set ----------------------------------------------------------------------
+
+typeset -A result
+put() { # put NAME < value
+    gh secret set "$1" -R "$repo" >/dev/null
+    result[$1]=set
+}
+
+if [[ ${plan[DEVELOPER_ID_APPLICATION_CERTIFICATE]} == set ]]; then
+    pick_identity
+    [[ -x $helper ]] || fail "missing $helper; run ./install.sh in ${root}"
+    p12_password=$(random_password)
+    info "exporting the certificate (macOS will ask to allow the export)"
+    MASG_P12_PASSWORD=$p12_password "$helper" "$identity_hash" "$tmp/identity.p12"
+    base64 -i "$tmp/identity.p12" | tr -d '\n' | put DEVELOPER_ID_APPLICATION_CERTIFICATE
+    print -rn -- "$p12_password" | put DEVELOPER_ID_APPLICATION_PASSWORD
+fi
+if [[ ${plan[KEYCHAIN_PASSWORD]} == set ]]; then
+    random_password | put KEYCHAIN_PASSWORD
+fi
+if [[ ${plan[APPLE_TEAM_ID]} == set ]]; then
+    pick_identity
+    print -rn -- "$team_id" | put APPLE_TEAM_ID
+fi
+if [[ ${plan[APPLE_ID]} == set ]]; then
+    get_apple_id
+    print -rn -- "$apple_id" | put APPLE_ID
+fi
+if [[ ${plan[APPLE_APP_SPECIFIC_PASSWORD]} == set ]]; then
+    get_app_password
+    print -rn -- "$app_password" | put APPLE_APP_SPECIFIC_PASSWORD
+fi
+
+print
+for n in $order; do
+    if [[ ${result[$n]:-} == set ]]; then print -r -- "  set   $n"
+    else print -r -- "  kept  $n"; fi
+done
